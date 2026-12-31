@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.random.Random
 
 class ChatStore(context: Context) {
 
@@ -42,10 +43,19 @@ class ChatStore(context: Context) {
         }
     }
 
-    fun upsertChat(peerAddress: String, peerName: String, lastMessage: String? = null, timestamp: Long? = null, incrementUnread: Boolean = false) {
+    fun upsertChat(
+        peerAddress: String,
+        peerName: String,
+        transport: TransportMode = TransportMode.BLUETOOTH,
+        lastMessage: String? = null,
+        timestamp: Long? = null,
+        incrementUnread: Boolean = false
+    ) {
         synchronized(lock) {
             val current = _chats.value.toMutableList()
-            val idx = current.indexOfFirst { it.peerAddress.equals(peerAddress, ignoreCase = true) }
+            val idx = current.indexOfFirst {
+                it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport
+            }
             if (idx >= 0) {
                 val old = current[idx]
                 val resolvedName = if (peerName.isNotBlank() && peerName != peerAddress) peerName else old.peerName
@@ -60,6 +70,7 @@ class ChatStore(context: Context) {
                     ChatEntity(
                         peerAddress = peerAddress,
                         peerName = peerName.ifBlank { peerAddress },
+                        transport = transport,
                         lastMessage = lastMessage ?: "",
                         lastTimestamp = timestamp ?: System.currentTimeMillis(),
                         unreadCount = if (incrementUnread) 1 else 0
@@ -74,57 +85,71 @@ class ChatStore(context: Context) {
         }
     }
 
-    fun markChatRead(peerAddress: String) {
+    fun markChatRead(peerAddress: String, transport: TransportMode) {
         synchronized(lock) {
             val updated = _chats.value.map {
-                if (it.peerAddress.equals(peerAddress, ignoreCase = true)) it.copy(unreadCount = 0) else it
+                if (it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport) {
+                    it.copy(unreadCount = 0)
+                } else it
             }
             _chats.value = updated
             saveChats(updated)
         }
     }
 
-    fun togglePin(peerAddress: String) {
+    fun togglePin(peerAddress: String, transport: TransportMode) {
         synchronized(lock) {
             val updated = _chats.value.map {
-                if (it.peerAddress.equals(peerAddress, ignoreCase = true)) it.copy(isPinned = !it.isPinned) else it
+                if (it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport) {
+                    it.copy(isPinned = !it.isPinned)
+                } else it
             }.sortedWith(compareByDescending<ChatEntity> { it.isPinned }.thenByDescending { it.lastTimestamp })
             _chats.value = updated
             saveChats(updated)
         }
     }
 
-    fun toggleMute(peerAddress: String) {
+    fun toggleMute(peerAddress: String, transport: TransportMode) {
         synchronized(lock) {
             val updated = _chats.value.map {
-                if (it.peerAddress.equals(peerAddress, ignoreCase = true)) it.copy(isMuted = !it.isMuted) else it
+                if (it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport) {
+                    it.copy(isMuted = !it.isMuted)
+                } else it
             }
             _chats.value = updated
             saveChats(updated)
         }
     }
 
-    fun clearChat(peerAddress: String) {
+    fun clearChat(peerAddress: String, transport: TransportMode) {
         synchronized(lock) {
-            val remainingMsgs = _messages.value.filterNot { it.peerAddress.equals(peerAddress, ignoreCase = true) }
+            val remainingMsgs = _messages.value.filterNot {
+                it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport
+            }
             _messages.value = remainingMsgs
             saveMessages(remainingMsgs)
 
             val updatedChats = _chats.value.map {
-                if (it.peerAddress.equals(peerAddress, ignoreCase = true)) it.copy(lastMessage = "", unreadCount = 0) else it
+                if (it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport) {
+                    it.copy(lastMessage = "", unreadCount = 0)
+                } else it
             }
             _chats.value = updatedChats
             saveChats(updatedChats)
         }
     }
 
-    fun deleteChat(peerAddress: String) {
+    fun deleteChat(peerAddress: String, transport: TransportMode) {
         synchronized(lock) {
-            val remainingMsgs = _messages.value.filterNot { it.peerAddress.equals(peerAddress, ignoreCase = true) }
+            val remainingMsgs = _messages.value.filterNot {
+                it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport
+            }
             _messages.value = remainingMsgs
             saveMessages(remainingMsgs)
 
-            val remainingChats = _chats.value.filterNot { it.peerAddress.equals(peerAddress, ignoreCase = true) }
+            val remainingChats = _chats.value.filterNot {
+                it.peerAddress.equals(peerAddress, ignoreCase = true) && it.transport == transport
+            }
             _chats.value = remainingChats
             saveChats(remainingChats)
         }
@@ -139,6 +164,7 @@ class ChatStore(context: Context) {
             upsertChat(
                 peerAddress = message.peerAddress,
                 peerName = peerName,
+                transport = message.transport,
                 lastMessage = message.text,
                 timestamp = message.timestamp,
                 incrementUnread = incrementUnread
@@ -216,7 +242,10 @@ class ChatStore(context: Context) {
             val obj = JSONObject().apply {
                 put("displayName", newSettings.displayName)
                 put("about", newSettings.about)
-                put("autoAcceptCalls", newSettings.autoAcceptCalls)
+                put("wifiId", newSettings.wifiId)
+                put("relayHost", newSettings.relayHost)
+                put("relayPort", newSettings.relayPort)
+                put("transportMode", newSettings.transportMode.name)
                 put("vibrateOnMessage", newSettings.vibrateOnMessage)
                 put("soundEnabled", newSettings.soundEnabled)
             }
@@ -233,6 +262,7 @@ class ChatStore(context: Context) {
                 ChatEntity(
                     peerAddress = o.getString("peerAddress"),
                     peerName = o.optString("peerName", o.getString("peerAddress")),
+                    transport = runCatching { TransportMode.valueOf(o.optString("transport", "BLUETOOTH")) }.getOrDefault(TransportMode.BLUETOOTH),
                     lastMessage = o.optString("lastMessage", ""),
                     lastTimestamp = o.optLong("lastTimestamp", 0L),
                     unreadCount = o.optInt("unreadCount", 0),
@@ -249,6 +279,7 @@ class ChatStore(context: Context) {
             arr.put(JSONObject().apply {
                 put("peerAddress", it.peerAddress)
                 put("peerName", it.peerName)
+                put("transport", it.transport.name)
                 put("lastMessage", it.lastMessage)
                 put("lastTimestamp", it.lastTimestamp)
                 put("unreadCount", it.unreadCount)
@@ -271,6 +302,7 @@ class ChatStore(context: Context) {
                     text = o.getString("text"),
                     isOutgoing = o.getBoolean("isOutgoing"),
                     timestamp = o.getLong("timestamp"),
+                    transport = runCatching { TransportMode.valueOf(o.optString("transport", "BLUETOOTH")) }.getOrDefault(TransportMode.BLUETOOTH),
                     status = runCatching { MessageStatus.valueOf(o.getString("status")) }.getOrDefault(MessageStatus.SENT),
                     isStarred = o.optBoolean("isStarred", false)
                 )
@@ -287,6 +319,7 @@ class ChatStore(context: Context) {
                 put("text", it.text)
                 put("isOutgoing", it.isOutgoing)
                 put("timestamp", it.timestamp)
+                put("transport", it.transport.name)
                 put("status", it.status.name)
                 put("isStarred", it.isStarred)
             })
@@ -304,6 +337,7 @@ class ChatStore(context: Context) {
                     id = o.getString("id"),
                     peerAddress = o.getString("peerAddress"),
                     peerName = o.optString("peerName", o.getString("peerAddress")),
+                    transport = runCatching { TransportMode.valueOf(o.optString("transport", "BLUETOOTH")) }.getOrDefault(TransportMode.BLUETOOTH),
                     direction = runCatching { CallDirection.valueOf(o.getString("direction")) }.getOrDefault(CallDirection.OUTGOING),
                     timestamp = o.getLong("timestamp"),
                     durationSeconds = o.optInt("durationSeconds", 0)
@@ -319,6 +353,7 @@ class ChatStore(context: Context) {
                 put("id", it.id)
                 put("peerAddress", it.peerAddress)
                 put("peerName", it.peerName)
+                put("transport", it.transport.name)
                 put("direction", it.direction.name)
                 put("timestamp", it.timestamp)
                 put("durationSeconds", it.durationSeconds)
@@ -342,6 +377,7 @@ class ChatStore(context: Context) {
                     peerName = o.optString("peerName", o.getString("peerAddress")),
                     text = o.getString("text"),
                     timestamp = ts,
+                    transport = runCatching { TransportMode.valueOf(o.optString("transport", "BLUETOOTH")) }.getOrDefault(TransportMode.BLUETOOTH),
                     isMine = o.optBoolean("isMine", false),
                     isViewed = o.optBoolean("isViewed", false)
                 )
@@ -358,6 +394,7 @@ class ChatStore(context: Context) {
                 put("peerName", it.peerName)
                 put("text", it.text)
                 put("timestamp", it.timestamp)
+                put("transport", it.transport.name)
                 put("isMine", it.isMine)
                 put("isViewed", it.isViewed)
             })
@@ -368,21 +405,40 @@ class ChatStore(context: Context) {
     private fun loadSettings(): UserSettings {
         val raw = prefs.getString(KEY_SETTINGS, null)
         val defaultName = Build.MODEL.ifBlank { "BT User" }
-        if (raw == null) return UserSettings(displayName = defaultName)
+        val generatedId = generateWifiId()
+        if (raw == null) {
+            val initial = UserSettings(displayName = defaultName, wifiId = generatedId)
+            updateSettings(initial)
+            return initial
+        }
         return runCatching {
             val o = JSONObject(raw)
-            UserSettings(
+            val savedId = o.optString("wifiId", "").ifBlank { generatedId }
+            val loaded = UserSettings(
                 displayName = o.optString("displayName", defaultName).ifBlank { defaultName },
                 about = o.optString("about", "Available on BT Chat"),
-                autoAcceptCalls = o.optBoolean("autoAcceptCalls", false),
+                wifiId = savedId,
+                relayHost = o.optString("relayHost", "broker.hivemq.com").ifBlank { "broker.hivemq.com" },
+                relayPort = o.optInt("relayPort", 1883).takeIf { it in 1..65535 } ?: 1883,
+                transportMode = runCatching { TransportMode.valueOf(o.optString("transportMode", "BLUETOOTH")) }.getOrDefault(TransportMode.BLUETOOTH),
                 vibrateOnMessage = o.optBoolean("vibrateOnMessage", true),
                 soundEnabled = o.optBoolean("soundEnabled", true)
             )
-        }.getOrDefault(UserSettings(displayName = defaultName))
+            if (o.optString("wifiId", "").isBlank()) {
+                updateSettings(loaded)
+            }
+            loaded
+        }.getOrDefault(UserSettings(displayName = defaultName, wifiId = generatedId))
+    }
+
+    private fun generateWifiId(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val suffix = (1..6).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+        return "BT-$suffix"
     }
 
     companion object {
-        private const val PREFS_NAME = "bt_chat_store_v1"
+        private const val PREFS_NAME = "bt_chat_store_v2"
         private const val KEY_CHATS = "chats"
         private const val KEY_MESSAGES = "messages"
         private const val KEY_CALL_LOGS = "call_logs"

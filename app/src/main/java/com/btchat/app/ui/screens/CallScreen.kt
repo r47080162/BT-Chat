@@ -1,6 +1,8 @@
 package com.btchat.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,25 +17,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.VolumeUp
-import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btchat.app.calling.ActiveCallState
 import com.btchat.app.calling.CallPhase
+import com.btchat.app.data.TransportMode
 import com.btchat.app.ui.components.AvatarBadge
 import com.btchat.app.ui.components.GlassBackdrop
 import com.btchat.app.ui.components.formatDuration
@@ -60,7 +65,7 @@ fun CallScreen(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = "BT CHAT VOICE CALL",
+                    text = if (callState.transport == TransportMode.BLUETOOTH) "BLUETOOTH VOICE CALL" else "WI-FI VOICE CALL",
                     color = BTColors.CyanAccent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -105,13 +110,13 @@ fun CallScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    CallCircleButton(
+                    FrostedCallCircle(
                         icon = Icons.Filled.CallEnd,
                         background = BTColors.DangerRed,
                         label = "Decline",
                         onClick = onReject
                     )
-                    CallCircleButton(
+                    FrostedCallCircle(
                         icon = Icons.Filled.Call,
                         background = BTColors.SuccessGreen,
                         label = "Answer",
@@ -125,22 +130,22 @@ fun CallScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CallCircleButton(
+                    FrostedCallCircle(
                         icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                        background = if (callState.isMuted) BTColors.SkyBlue else BTColors.GlassSurfaceStrong,
+                        background = if (callState.isMuted) BTColors.SkyBlue else Color.White.copy(alpha = 0.14f),
                         label = if (callState.isMuted) "Unmute" else "Mute",
                         onClick = onToggleMute
                     )
-                    CallCircleButton(
+                    FrostedCallCircle(
                         icon = Icons.Filled.CallEnd,
                         background = BTColors.DangerRed,
                         label = "End",
                         size = 72.dp,
                         onClick = onEndCall
                     )
-                    CallCircleButton(
-                        icon = if (callState.isSpeakerOn) Icons.Filled.VolumeUp else Icons.Outlined.VolumeUp,
-                        background = if (callState.isSpeakerOn) BTColors.SkyBlue else BTColors.GlassSurfaceStrong,
+                    FrostedCallCircle(
+                        icon = if (callState.isSpeakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Outlined.VolumeUp,
+                        background = if (callState.isSpeakerOn) BTColors.SkyBlue else Color.White.copy(alpha = 0.14f),
                         label = "Speaker",
                         onClick = onToggleSpeaker
                     )
@@ -151,12 +156,12 @@ fun CallScreen(
 }
 
 @Composable
-private fun CallCircleButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+private fun FrostedCallCircle(
+    icon: ImageVector,
     background: Color,
     label: String,
     iconTint: Color = Color.White,
-    size: androidx.compose.ui.unit.Dp = 64.dp,
+    size: Dp = 64.dp,
     onClick: () -> Unit
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -164,17 +169,21 @@ private fun CallCircleButton(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
-                .background(background),
+                .background(background)
+                .border(
+                    1.dp,
+                    Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.35f), Color.White.copy(alpha = 0.08f))),
+                    CircleShape
+                )
+                .clickable { onClick() },
             contentAlignment = Alignment.Center
         ) {
-            IconButton(onClick = onClick, modifier = Modifier.fillMaxSize()) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = iconTint,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = iconTint,
+                modifier = Modifier.size(28.dp)
+            )
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(text = label, color = BTColors.TextSecondary, fontSize = 12.sp)

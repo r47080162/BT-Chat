@@ -16,7 +16,9 @@ import com.btchat.app.data.MessageEntity
 import com.btchat.app.data.MessageStatus
 import com.btchat.app.data.PeerDevice
 import com.btchat.app.data.StatusEntity
+import com.btchat.app.data.TransportMode
 import com.btchat.app.data.UserSettings
+import com.btchat.app.transport.IncomingPacketEvent
 import com.btchat.app.transport.PacketType
 import com.btchat.app.transport.WirePacket
 import kotlinx.coroutines.delay
@@ -26,11 +28,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+data class OpenChatKey(
+    val peerAddress: String,
+    val peerName: String,
+    val transport: TransportMode
+)
+
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as BTChatApp
     private val store = app.store
-    val transport = app.transport
+    val btTransport = app.btTransport
+    val wifiTransport = app.wifiTransport
     val callManager = app.callManager
 
     val chats: StateFlow<List<ChatEntity>> = store.chats
@@ -39,144 +48,197 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val statuses: StateFlow<List<StatusEntity>> = store.statuses
     val settings: StateFlow<UserSettings> = store.settings
 
-    val isBluetoothSupported: StateFlow<Boolean> = transport.isBluetoothSupported
-    val isBluetoothEnabled: StateFlow<Boolean> = transport.isBluetoothEnabled
-    val isDiscovering: StateFlow<Boolean> = transport.isDiscovering
-    val pairedDevices: StateFlow<List<PeerDevice>> = transport.pairedDevices
-    val discoveredDevices: StateFlow<List<PeerDevice>> = transport.discoveredDevices
-    val connectedAddresses: StateFlow<Set<String>> = transport.connectedAddresses
-    val statusMessage: StateFlow<String> = transport.statusMessage
+    val isBluetoothEnabled: StateFlow<Boolean> = btTransport.isBluetoothEnabled
+    val isBtDiscovering: StateFlow<Boolean> = btTransport.isDiscovering
+    val pairedDevices: StateFlow<List<PeerDevice>> = btTransport.pairedDevices
+    val discoveredDevices: StateFlow<List<PeerDevice>> = btTransport.discoveredDevices
+    val connectedBtAddresses: StateFlow<Set<String>> = btTransport.connectedAddresses
+    val btStatusMessage: StateFlow<String> = btTransport.statusMessage
+
+    val isWifiRelayConnected: StateFlow<Boolean> = wifiTransport.isRelayConnected
+    val isWifiScanning: StateFlow<Boolean> = wifiTransport.isScanning
+    val wifiLanPeers: StateFlow<List<PeerDevice>> = wifiTransport.lanPeers
+    val wifiStatusMessage: StateFlow<String> = wifiTransport.statusMessage
+
     val activeCall: StateFlow<ActiveCallState> = callManager.state
 
-    private val _selectedPeerAddress = MutableStateFlow<String?>(null)
-    val selectedPeerAddress: StateFlow<String?> = _selectedPeerAddress.asStateFlow()
+    private val _selectedChat = MutableStateFlow<OpenChatKey?>(null)
+    val selectedChat: StateFlow<OpenChatKey?> = _selectedChat.asStateFlow()
 
     private val _typingPeers = MutableStateFlow<Set<String>>(emptySet())
     val typingPeers: StateFlow<Set<String>> = _typingPeers.asStateFlow()
 
+    private val _noticeMessage = MutableStateFlow<String?>(null)
+    val noticeMessage: StateFlow<String?> = _noticeMessage.asStateFlow()
+
     init {
-        viewModelScope.launch {
-            transport.incomingPackets.collect { event ->
-                val pkt = event.packet
-                when (pkt.type) {
-                    PacketType.HELLO -> {
-                        store.upsertChat(event.peerAddress, event.peerName)
+        viewModelScope.launch { btTransport.incomingPackets.collect { handleIncoming(it) } }
+        viewModelScope.launch { wifiTransport.incomingPackets.collect { handleIncoming(it) } }
+    }
+
+    private fun handleIncoming(event: IncomingPacketEvent) {
+        val pkt = event.packet
+        val transport = event.transport
+        val openKey = _selectedChat.value
+        val isOpen = openKey != null &&
+            openKey.transport == transport &&
+            openKey.peerAddress.equals(event.peerAddress, ignoreCase = true)
+
+        when (pkt.type) {
+            PacketType.HELLO -> {
+                store.upsertChat(event.peerAddress, event.peerName, transport)
+            }
+            PacketType.TEXT -> {
+                store.addMessage(
+                    MessageEntity(
+                        id = pkt.id,
+                        peerAddress = event.peerAddress,
+                        text = pkt.body,
+                        isOutgoing = false,
+                        timestamp = pkt.timestamp,
+                        transport = transport,
+                        status = MessageStatus.DELIVERED
+                    ),
+                    peerName = event.peerName,
+                    incrementUnread = !isOpen
+                )
+                viewModelScope.launch {
+                    val ack = WirePacket(
+                        id = UUID.randomUUID().toString(),
+                        type = PacketType.ACK,
+                        senderName = settings.value.displayName,
+                        body = pkt.id
+                    )
+                    if (transport == TransportMode.BLUETOOTH) {
+                        btTransport.sendPacket(event.peerAddress, ack)
+                    } else {
+                        wifiTransport.sendPacket(event.peerAddress, ack)
                     }
-                    PacketType.TEXT -> {
-                        val isOpen = _selectedPeerAddress.value.equals(event.peerAddress, ignoreCase = true)
-                        store.addMessage(
-                            MessageEntity(
-                                id = pkt.id,
-                                peerAddress = event.peerAddress,
-                                text = pkt.body,
-                                isOutgoing = false,
-                                timestamp = pkt.timestamp,
-                                status = MessageStatus.DELIVERED
-                            ),
-                            peerName = event.peerName,
-                            incrementUnread = !isOpen
-                        )
-                        // Send delivery ACK back
-                        launch {
-                            transport.sendPacket(
-                                event.peerAddress,
-                                WirePacket(
-                                    id = UUID.randomUUID().toString(),
-                                    type = PacketType.ACK,
-                                    senderName = settings.value.displayName,
-                                    body = pkt.id
-                                )
-                            )
-                        }
-                        if (!isOpen && settings.value.vibrateOnMessage) {
-                            vibrateBriefly()
-                        }
-                    }
-                    PacketType.ACK -> {
-                        if (pkt.body.isNotBlank()) {
-                            store.updateMessageStatus(pkt.body, MessageStatus.DELIVERED)
-                        }
-                    }
-                    PacketType.TYPING -> {
-                        val addr = event.peerAddress
-                        _typingPeers.value = _typingPeers.value + addr
-                        launch {
-                            delay(2500L)
-                            _typingPeers.value = _typingPeers.value - addr
-                        }
-                    }
-                    PacketType.STATUS -> {
-                        store.addStatus(
-                            StatusEntity(
-                                id = pkt.id,
-                                peerAddress = event.peerAddress,
-                                peerName = event.peerName,
-                                text = pkt.body,
-                                timestamp = pkt.timestamp,
-                                isMine = false,
-                                isViewed = false
-                            )
-                        )
-                    }
-                    PacketType.CALL_OFFER -> {
-                        callManager.handleIncomingOffer(event.peerAddress, event.peerName, pkt)
-                    }
-                    PacketType.CALL_ANSWER -> {
-                        callManager.handleIncomingAnswer(event.peerAddress, pkt)
-                    }
-                    PacketType.CALL_REJECT -> {
-                        callManager.handleRemoteRejectOrEnd(event.peerAddress, "Call declined")
-                    }
-                    PacketType.CALL_END -> {
-                        callManager.handleRemoteRejectOrEnd(event.peerAddress, "Call ended")
-                    }
+                }
+                if (!isOpen && settings.value.vibrateOnMessage) {
+                    vibrateBriefly()
+                }
+            }
+            PacketType.ACK -> {
+                if (pkt.body.isNotBlank()) {
+                    store.updateMessageStatus(pkt.body, MessageStatus.DELIVERED)
+                }
+            }
+            PacketType.TYPING -> {
+                val key = "${transport.name}:${event.peerAddress}"
+                _typingPeers.value = _typingPeers.value + key
+                viewModelScope.launch {
+                    delay(2500L)
+                    _typingPeers.value = _typingPeers.value - key
+                }
+            }
+            PacketType.STATUS -> {
+                store.addStatus(
+                    StatusEntity(
+                        id = pkt.id,
+                        peerAddress = event.peerAddress,
+                        peerName = event.peerName,
+                        text = pkt.body,
+                        timestamp = pkt.timestamp,
+                        transport = transport,
+                        isMine = false,
+                        isViewed = false
+                    )
+                )
+            }
+            PacketType.CALL_OFFER -> {
+                callManager.handleIncomingOffer(event.peerAddress, event.peerName, transport, pkt)
+            }
+            PacketType.CALL_ANSWER -> {
+                callManager.handleIncomingAnswer(event.peerAddress, transport, pkt)
+            }
+            PacketType.CALL_REJECT -> {
+                callManager.handleRemoteRejectOrEnd(event.peerAddress, "Call declined")
+            }
+            PacketType.CALL_END -> {
+                callManager.handleRemoteRejectOrEnd(event.peerAddress, "Call ended")
+            }
+            PacketType.AUDIO_FRAME -> {
+                if (transport == TransportMode.WIFI) {
+                    callManager.handleIncomingAudioFrame(event.peerAddress, pkt.body)
                 }
             }
         }
     }
 
-    fun startBluetooth() {
-        transport.registerAndStart()
+    fun startTransports() {
+        btTransport.registerAndStart()
+        wifiTransport.start()
     }
 
-    fun refreshPairedDevices() {
-        transport.refreshPairedDevices()
+    fun setTransportMode(mode: TransportMode) {
+        val current = settings.value
+        if (current.transportMode == mode) return
+        store.updateSettings(current.copy(transportMode = mode))
+        if (mode == TransportMode.BLUETOOTH) {
+            btTransport.refreshPairedDevices()
+            btTransport.startServer()
+        } else {
+            wifiTransport.start()
+        }
     }
 
-    fun startDiscovery() {
-        transport.startDiscovery()
+    fun refreshPairedDevices() = btTransport.refreshPairedDevices()
+    fun startBtDiscovery() = btTransport.startDiscovery()
+    fun stopBtDiscovery() = btTransport.stopDiscovery()
+    fun scanWifiLan() = wifiTransport.scanLanPeers()
+    fun restartWifiRelay() = wifiTransport.restartRelay()
+
+    fun openChat(peerAddress: String, peerName: String, transport: TransportMode) {
+        store.upsertChat(peerAddress, peerName, transport)
+        store.markChatRead(peerAddress, transport)
+        _selectedChat.value = OpenChatKey(peerAddress, peerName, transport)
+        if (transport == TransportMode.BLUETOOTH) {
+            viewModelScope.launch { btTransport.connectToPeer(peerAddress) }
+        }
     }
 
-    fun stopDiscovery() {
-        transport.stopDiscovery()
-    }
-
-    fun openChat(peerAddress: String, peerName: String) {
-        store.upsertChat(peerAddress, peerName)
-        store.markChatRead(peerAddress)
-        _selectedPeerAddress.value = peerAddress
+    fun addWifiPeerById(rawId: String) {
+        val id = rawId.trim().uppercase()
+        if (id.length < 4) {
+            showNotice("Enter a valid BT Chat Wi-Fi ID (e.g. BT-4K9M2X)")
+            return
+        }
+        if (id.equals(settings.value.wifiId, ignoreCase = true)) {
+            showNotice("That's your own Wi-Fi ID")
+            return
+        }
+        val name = wifiTransport.getPeerName(id)
+        store.upsertChat(id, name, TransportMode.WIFI)
+        _selectedChat.value = OpenChatKey(id, name, TransportMode.WIFI)
         viewModelScope.launch {
-            transport.connectToPeer(peerAddress)
+            wifiTransport.sendPacket(
+                id,
+                WirePacket(type = PacketType.HELLO, senderName = settings.value.displayName, body = "BTChat")
+            )
         }
     }
 
     fun closeChat() {
-        _selectedPeerAddress.value = null
+        _selectedChat.value = null
     }
 
-    fun connectPeer(peer: PeerDevice, onResult: ((Boolean) -> Unit)? = null) {
-        viewModelScope.launch {
-            val ok = transport.connectToPeer(peer.address)
-            if (ok) {
-                store.upsertChat(peer.address, peer.name)
-            }
-            onResult?.invoke(ok)
+    /**
+     * STRICT transport routing:
+     * - In BLUETOOTH mode, messages can ONLY be sent over Bluetooth RFCOMM.
+     * - In WIFI mode, messages can ONLY be sent over Wi-Fi (LAN TCP or cross-network relay).
+     */
+    fun sendMessage(peerAddress: String, peerName: String, chatTransport: TransportMode, text: String) {
+        val activeMode = settings.value.transportMode
+        if (activeMode != chatTransport) {
+            val needed = if (chatTransport == TransportMode.BLUETOOTH) "Bluetooth" else "Wi-Fi"
+            val currentLabel = if (activeMode == TransportMode.BLUETOOTH) "Bluetooth" else "Wi-Fi"
+            showNotice("You're in $currentLabel mode. Switch to $needed mode to text this contact.")
+            return
         }
-    }
-
-    fun sendMessage(peerAddress: String, peerName: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+
         val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val message = MessageEntity(
@@ -185,41 +247,51 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             text = trimmed,
             isOutgoing = true,
             timestamp = now,
+            transport = activeMode,
             status = MessageStatus.SENDING
         )
         store.addMessage(message, peerName = peerName, incrementUnread = false)
 
         viewModelScope.launch {
-            val ok = transport.sendPacket(
-                peerAddress,
-                WirePacket(
-                    id = msgId,
-                    type = PacketType.TEXT,
-                    senderName = settings.value.displayName,
-                    body = trimmed,
-                    timestamp = now
-                )
+            val pkt = WirePacket(
+                id = msgId,
+                type = PacketType.TEXT,
+                senderName = settings.value.displayName,
+                body = trimmed,
+                timestamp = now
             )
+            val ok = when (activeMode) {
+                TransportMode.BLUETOOTH -> btTransport.sendPacket(peerAddress, pkt)
+                TransportMode.WIFI -> wifiTransport.sendPacket(peerAddress, pkt)
+            }
             store.updateMessageStatus(msgId, if (ok) MessageStatus.SENT else MessageStatus.FAILED)
+            if (!ok) {
+                showNotice(
+                    if (activeMode == TransportMode.BLUETOOTH) {
+                        "Bluetooth send failed — make sure BT is on and peer has BT Chat open"
+                    } else {
+                        "Wi-Fi send failed — check your Wi-Fi / internet connection"
+                    }
+                )
+            }
         }
     }
 
-    fun sendTyping(peerAddress: String) {
-        if (!transport.isConnected(peerAddress)) return
+    fun sendTyping(peerAddress: String, chatTransport: TransportMode) {
+        if (settings.value.transportMode != chatTransport) return
         viewModelScope.launch {
-            transport.sendPacket(
-                peerAddress,
-                WirePacket(
-                    type = PacketType.TYPING,
-                    senderName = settings.value.displayName
-                )
-            )
+            val pkt = WirePacket(type = PacketType.TYPING, senderName = settings.value.displayName)
+            when (chatTransport) {
+                TransportMode.BLUETOOTH -> if (btTransport.isConnected(peerAddress)) btTransport.sendPacket(peerAddress, pkt)
+                TransportMode.WIFI -> wifiTransport.sendPacket(peerAddress, pkt)
+            }
         }
     }
 
     fun postStatus(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        val activeMode = settings.value.transportMode
         val id = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val myName = settings.value.displayName.ifBlank { Build.MODEL }
@@ -230,41 +302,69 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 peerName = myName,
                 text = trimmed,
                 timestamp = now,
+                transport = activeMode,
                 isMine = true,
                 isViewed = true
             )
         )
         viewModelScope.launch {
-            transport.broadcastPacket(
-                WirePacket(
-                    id = id,
-                    type = PacketType.STATUS,
-                    senderName = myName,
-                    body = trimmed,
-                    timestamp = now
-                )
+            val pkt = WirePacket(
+                id = id,
+                type = PacketType.STATUS,
+                senderName = myName,
+                body = trimmed,
+                timestamp = now
             )
+            when (activeMode) {
+                TransportMode.BLUETOOTH -> btTransport.broadcastPacket(pkt)
+                TransportMode.WIFI -> {
+                    val wifiIds = chats.value.filter { it.transport == TransportMode.WIFI }.map { it.peerAddress }.toSet()
+                    wifiTransport.broadcastStatus(pkt, wifiIds)
+                }
+            }
         }
     }
 
     fun markStatusViewed(statusId: String) = store.markStatusViewed(statusId)
 
-    fun startVoiceCall(peerAddress: String, peerName: String) {
-        callManager.startOutgoingCall(peerAddress, peerName)
+    fun startVoiceCall(peerAddress: String, peerName: String, chatTransport: TransportMode) {
+        val activeMode = settings.value.transportMode
+        if (activeMode != chatTransport) {
+            val needed = if (chatTransport == TransportMode.BLUETOOTH) "Bluetooth" else "Wi-Fi"
+            showNotice("Switch to $needed mode to call this contact.")
+            return
+        }
+        callManager.startOutgoingCall(peerAddress, peerName, activeMode)
     }
 
-    fun togglePin(peerAddress: String) = store.togglePin(peerAddress)
-    fun toggleMute(peerAddress: String) = store.toggleMute(peerAddress)
-    fun clearChat(peerAddress: String) = store.clearChat(peerAddress)
-    fun deleteChat(peerAddress: String) {
-        store.deleteChat(peerAddress)
-        if (_selectedPeerAddress.value == peerAddress) {
-            _selectedPeerAddress.value = null
+    fun togglePin(peerAddress: String, transport: TransportMode) = store.togglePin(peerAddress, transport)
+    fun toggleMute(peerAddress: String, transport: TransportMode) = store.toggleMute(peerAddress, transport)
+    fun clearChat(peerAddress: String, transport: TransportMode) = store.clearChat(peerAddress, transport)
+    fun deleteChat(peerAddress: String, transport: TransportMode) {
+        store.deleteChat(peerAddress, transport)
+        val open = _selectedChat.value
+        if (open != null && open.peerAddress == peerAddress && open.transport == transport) {
+            _selectedChat.value = null
         }
     }
     fun toggleStar(messageId: String) = store.toggleStar(messageId)
     fun clearCallLogs() = store.clearCallLogs()
-    fun updateSettings(newSettings: UserSettings) = store.updateSettings(newSettings)
+
+    fun updateSettings(newSettings: UserSettings) {
+        val relayChanged = newSettings.relayHost != settings.value.relayHost || newSettings.relayPort != settings.value.relayPort
+        store.updateSettings(newSettings)
+        if (relayChanged) {
+            wifiTransport.restartRelay()
+        }
+    }
+
+    fun clearNotice() {
+        _noticeMessage.value = null
+    }
+
+    private fun showNotice(msg: String) {
+        _noticeMessage.value = msg
+    }
 
     private fun vibrateBriefly() {
         runCatching {

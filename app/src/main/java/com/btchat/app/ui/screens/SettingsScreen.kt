@@ -15,9 +15,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -32,25 +35,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btchat.app.BuildConfig
 import com.btchat.app.R
+import com.btchat.app.data.TransportMode
 import com.btchat.app.data.UserSettings
+import com.btchat.app.ui.components.FrostedPillButton
 import com.btchat.app.ui.components.GlassSurface
+import com.btchat.app.ui.components.TransportModePillToggle
 import com.btchat.app.ui.theme.BTColors
 
 @Composable
 fun SettingsScreen(
     settings: UserSettings,
+    isWifiRelayConnected: Boolean,
     onUpdateSettings: (UserSettings) -> Unit,
+    onSelectTransportMode: (TransportMode) -> Unit,
     onMakeDiscoverable: () -> Unit,
+    onReconnectRelay: () -> Unit,
     onRequestPermissions: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     var nameDraft by remember(settings.displayName) { mutableStateOf(settings.displayName) }
     var aboutDraft by remember(settings.about) { mutableStateOf(settings.about) }
+    var relayHostDraft by remember(settings.relayHost) { mutableStateOf(settings.relayHost) }
+    var relayPortDraft by remember(settings.relayPort) { mutableStateOf(settings.relayPort.toString()) }
+    var copiedId by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -58,7 +73,7 @@ fun SettingsScreen(
             .statusBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(bottom = 110.dp),
+            .padding(bottom = 114.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Spacer(modifier = Modifier.height(6.dp))
@@ -86,7 +101,7 @@ fun SettingsScreen(
                         .clip(RoundedCornerShape(14.dp))
                 )
                 Spacer(modifier = Modifier.width(12.dp))
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "BT Chat v${BuildConfig.VERSION_NAME}",
                         color = BTColors.TextPrimary,
@@ -94,9 +109,118 @@ fun SettingsScreen(
                         fontSize = 16.sp
                     )
                     Text(
-                        text = "Blue Glass Edition • Offline RFCOMM",
+                        text = "Frosted Glass • BT & Cross-Wi-Fi",
                         color = BTColors.TextSecondary,
                         fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // Strict Transport Mode
+        GlassSurface(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Active Mode", color = BTColors.CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (settings.transportMode == TransportMode.BLUETOOTH) "Bluetooth only" else "Wi-Fi only",
+                        color = BTColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                TransportModePillToggle(
+                    mode = settings.transportMode,
+                    onSelectMode = onSelectTransportMode
+                )
+            }
+        }
+
+        // Cross-network Wi-Fi ID & Relay settings
+        GlassSurface(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("Cross-Network Wi-Fi", color = BTColors.CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Your Wi-Fi ID", color = BTColors.TextMuted, fontSize = 11.sp)
+                        Text(settings.wifiId, color = BTColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                        Text(
+                            text = if (isWifiRelayConnected) "Relay connected" else "Relay disconnected",
+                            color = if (isWifiRelayConnected) BTColors.SuccessGreen else BTColors.WarningAmber,
+                            fontSize = 11.sp
+                        )
+                    }
+                    FrostedPillButton(
+                        text = if (copiedId) "Copied" else "Copy",
+                        icon = Icons.Filled.ContentCopy,
+                        onClick = {
+                            clipboard.setText(AnnotatedString(settings.wifiId))
+                            copiedId = true
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = relayHostDraft,
+                        onValueChange = { relayHostDraft = it },
+                        label = { Text("Relay Host") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = BTColors.CyanAccent,
+                            unfocusedBorderColor = BTColors.GlassBorder,
+                            focusedTextColor = BTColors.TextPrimary,
+                            unfocusedTextColor = BTColors.TextPrimary
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = relayPortDraft,
+                        onValueChange = { relayPortDraft = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = BTColors.CyanAccent,
+                            unfocusedBorderColor = BTColors.GlassBorder,
+                            focusedTextColor = BTColors.TextPrimary,
+                            unfocusedTextColor = BTColors.TextPrimary
+                        ),
+                        modifier = Modifier.width(96.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FrostedPillButton(
+                        text = "Save Relay",
+                        icon = Icons.Filled.Save,
+                        filled = true,
+                        onClick = {
+                            val port = relayPortDraft.toIntOrNull()?.takeIf { it in 1..65535 } ?: 1883
+                            onUpdateSettings(
+                                settings.copy(
+                                    relayHost = relayHostDraft.trim().ifBlank { "broker.hivemq.com" },
+                                    relayPort = port
+                                )
+                            )
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FrostedPillButton(
+                        text = "Reconnect",
+                        icon = Icons.Filled.Refresh,
+                        onClick = onReconnectRelay,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -105,12 +229,7 @@ fun SettingsScreen(
         // Profile settings
         GlassSurface(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "Profile",
-                    color = BTColors.CyanAccent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Text("Profile", color = BTColors.CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = nameDraft,
@@ -140,7 +259,10 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                Button(
+                FrostedPillButton(
+                    text = "Save Profile",
+                    icon = Icons.Filled.Save,
+                    filled = true,
                     onClick = {
                         onUpdateSettings(
                             settings.copy(
@@ -149,25 +271,16 @@ fun SettingsScreen(
                             )
                         )
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = BTColors.RoyalBlue),
-                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.align(Alignment.End)
-                ) {
-                    Text("Save Profile")
-                }
+                )
             }
         }
 
-        // Bluetooth & Call controls
+        // Bluetooth & Notifications
         GlassSurface(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "Bluetooth & Notifications",
-                    color = BTColors.CyanAccent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+                Text("Bluetooth & Alerts", color = BTColors.CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -189,20 +302,18 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedButton(
+                    FrostedPillButton(
+                        text = "Discoverable",
+                        icon = Icons.Filled.Visibility,
                         onClick = onMakeDiscoverable,
-                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Make Discoverable", color = BTColors.TextPrimary, fontSize = 12.sp)
-                    }
-                    OutlinedButton(
+                    )
+                    FrostedPillButton(
+                        text = "Permissions",
+                        icon = Icons.Filled.Security,
                         onClick = onRequestPermissions,
-                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Check Permissions", color = BTColors.CyanAccent, fontSize = 12.sp)
-                    }
+                    )
                 }
             }
         }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Check
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Update
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Settings
@@ -38,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -47,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btchat.app.data.MessageStatus
+import com.btchat.app.data.TransportMode
 import com.btchat.app.ui.theme.BTColors
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -72,22 +76,21 @@ fun GlassBackdrop(content: @Composable BoxScope.() -> Unit) {
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF0A1428),
+                        Color(0xFF0B162C),
                         BTColors.DeepNavy,
-                        Color(0xFF081224)
+                        Color(0xFF081226)
                     )
                 )
             )
     ) {
-        // Subtle ambient cyan/blue glow behind the glass cards
         Box(
             modifier = Modifier
-                .size(320.dp)
+                .size(340.dp)
                 .align(Alignment.TopEnd)
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            BTColors.CyanAccent.copy(alpha = 0.08f),
+                            BTColors.CyanAccent.copy(alpha = 0.11f),
                             Color.Transparent
                         )
                     )
@@ -95,12 +98,12 @@ fun GlassBackdrop(content: @Composable BoxScope.() -> Unit) {
         )
         Box(
             modifier = Modifier
-                .size(280.dp)
+                .size(300.dp)
                 .align(Alignment.BottomStart)
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            BTColors.RoyalBlue.copy(alpha = 0.10f),
+                            BTColors.RoyalBlue.copy(alpha = 0.13f),
                             Color.Transparent
                         )
                     )
@@ -110,21 +113,216 @@ fun GlassBackdrop(content: @Composable BoxScope.() -> Unit) {
     }
 }
 
+/**
+ * Translucent frosted-glass surface with subtle specular edge highlight.
+ */
 @Composable
 fun GlassSurface(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 20.dp,
+    cornerRadius: Dp = 22.dp,
     strong: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
+    val fillBrush = if (strong) {
+        Brush.verticalGradient(
+            listOf(
+                Color(0xFF1F3558).copy(alpha = 0.80f),
+                Color(0xFF13223A).copy(alpha = 0.72f)
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                Color(0xFF1A2E4D).copy(alpha = 0.62f),
+                Color(0xFF112036).copy(alpha = 0.52f)
+            )
+        )
+    }
+    val borderBrush = Brush.verticalGradient(
+        listOf(
+            Color.White.copy(alpha = if (strong) 0.28f else 0.20f),
+            BTColors.SkyBlue.copy(alpha = 0.12f)
+        )
+    )
     Box(
         modifier = modifier
+            .shadow(elevation = if (strong) 10.dp else 4.dp, shape = shape, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f))
             .clip(shape)
-            .background(if (strong) BTColors.GlassSurfaceStrong else BTColors.GlassSurface)
-            .border(1.dp, BTColors.GlassBorder, shape),
+            .background(fillBrush)
+            .border(1.dp, borderBrush, shape),
         content = content
     )
+}
+
+@Composable
+fun FrostedCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color = BTColors.TextPrimary,
+    size: Dp = 44.dp,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = CircleShape
+    Box(
+        modifier = modifier
+            .size(size)
+            .shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.4f))
+            .clip(shape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.16f),
+                        Color(0xFF162742).copy(alpha = 0.68f)
+                    )
+                )
+            )
+            .border(
+                1.dp,
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.30f), BTColors.SkyBlue.copy(alpha = 0.12f))
+                ),
+                shape
+            )
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+@Composable
+fun FrostedPillButton(
+    text: String,
+    onClick: () -> Unit,
+    icon: ImageVector? = null,
+    accent: Color = BTColors.CyanAccent,
+    filled: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(24.dp)
+    val bg = if (filled) {
+        Brush.horizontalGradient(
+            listOf(
+                BTColors.RoyalBlue.copy(alpha = 0.85f),
+                BTColors.SkyBlue.copy(alpha = 0.82f)
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                Color.White.copy(alpha = 0.15f),
+                Color(0xFF162742).copy(alpha = 0.68f)
+            )
+        )
+    }
+    Row(
+        modifier = modifier
+            .shadow(4.dp, shape, ambientColor = Color.Black.copy(alpha = 0.35f))
+            .clip(shape)
+            .background(bg)
+            .border(
+                1.dp,
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.32f), accent.copy(alpha = 0.18f))
+                ),
+                shape
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (filled) Color.White else accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+        }
+        Text(
+            text = text,
+            color = if (filled) Color.White else BTColors.TextPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun TransportModePillToggle(
+    mode: TransportMode,
+    onSelectMode: (TransportMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    GlassSurface(cornerRadius = 24.dp, strong = true, modifier = modifier) {
+        Row(
+            modifier = Modifier.padding(3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TransportOptionChip(
+                label = "BT",
+                icon = Icons.Filled.Bluetooth,
+                selected = mode == TransportMode.BLUETOOTH,
+                onClick = { onSelectMode(TransportMode.BLUETOOTH) }
+            )
+            Spacer(modifier = Modifier.width(2.dp))
+            TransportOptionChip(
+                label = "Wi-Fi",
+                icon = Icons.Filled.Wifi,
+                selected = mode == TransportMode.WIFI,
+                onClick = { onSelectMode(TransportMode.WIFI) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransportOptionChip(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(20.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(
+                if (selected) {
+                    Brush.horizontalGradient(listOf(BTColors.RoyalBlue.copy(alpha = 0.85f), BTColors.CyanAccent.copy(alpha = 0.65f)))
+                } else {
+                    Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                }
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) Color.White else BTColors.TextSecondary,
+            modifier = Modifier.size(14.dp)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = label,
+            color = if (selected) Color.White else BTColors.TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
 }
 
 @Composable
@@ -147,11 +345,7 @@ fun AvatarBadge(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(BTColors.RoyalBlue, BTColors.CyanAccent)
-                    )
-                ),
+                .background(Brush.linearGradient(listOf(BTColors.RoyalBlue, BTColors.CyanAccent))),
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -207,14 +401,14 @@ fun FloatingPillNavBar(
         contentAlignment = Alignment.Center
     ) {
         GlassSurface(
-            cornerRadius = 32.dp,
+            cornerRadius = 34.dp,
             strong = true,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -223,8 +417,24 @@ fun FloatingPillNavBar(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(if (selected) BTColors.ActivePillBlue else Color.Transparent)
+                            .clip(RoundedCornerShape(26.dp))
+                            .background(
+                                if (selected) {
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color.White.copy(alpha = 0.16f),
+                                            BTColors.ActivePillBlue
+                                        )
+                                    )
+                                } else {
+                                    Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+                                }
+                            )
+                            .border(
+                                width = if (selected) 1.dp else 0.dp,
+                                color = if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent,
+                                shape = RoundedCornerShape(26.dp)
+                            )
                             .clickable { onSelectTab(tab) }
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center

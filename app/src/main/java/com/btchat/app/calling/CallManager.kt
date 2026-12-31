@@ -19,12 +19,15 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.btchat.app.data.CallDirection
 import com.btchat.app.data.CallLogEntity
+import com.btchat.app.data.TransportMode
 import com.btchat.app.transport.BluetoothTransportManager
 import com.btchat.app.transport.PacketType
+import com.btchat.app.transport.WifiTransportManager
 import com.btchat.app.transport.WirePacket
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +56,7 @@ data class ActiveCallState(
     val callId: String = "",
     val peerAddress: String = "",
     val peerName: String = "",
+    val transport: TransportMode = TransportMode.BLUETOOTH,
     val isOutgoing: Boolean = true,
     val durationSeconds: Int = 0,
     val isMuted: Boolean = false,
@@ -63,17 +67,20 @@ data class ActiveCallState(
 @SuppressLint("MissingPermission")
 class CallManager(
     private val context: Context,
-    private val transport: BluetoothTransportManager,
+    private val btTransport: BluetoothTransportManager,
+    private val wifiTransport: WifiTransportManager,
     private val localNameProvider: () -> String,
     private val onCallFinished: (CallLogEntity) -> Unit
 ) {
     companion object {
         private const val TAG = "BTChatCall"
-        private const val SAMPLE_RATE = 16000
+        private const val BT_SAMPLE_RATE = 16000
+        private const val WIFI_SAMPLE_RATE = 8000
         private const val CHANNEL_IN = AudioFormat.CHANNEL_IN_MONO
         private const val CHANNEL_OUT = AudioFormat.CHANNEL_OUT_MONO
         private const val AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT
-        private const val FRAME_BYTES = 640 // 20ms at 16kHz 16-bit mono
+        private const val BT_FRAME_BYTES = 640
+        private const val WIFI_FRAME_BYTES = 960 // 60ms at 8kHz 16-bit mono
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -83,10 +90,13 @@ class CallManager(
     val state: StateFlow<ActiveCallState> = _state.asStateFlow()
 
     @Volatile
-    private var audioSocket: BluetoothSocket? = null
+    private var btAudioSocket: BluetoothSocket? = null
 
     @Volatile
-    private var audioServerSocket: BluetoothServerSocket? = null
+    private var btAudioServerSocket: BluetoothServerSocket? = null
+
+    @Volatile
+    private var wifiAudioTrack: AudioTrack? = null
 
     private var timerJob: Job? = null
     private var timeoutJob: Job? = null
@@ -102,20 +112,30 @@ class CallManager(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun startOutgoingCall(peerAddress: String, peerName: String) {
+    private suspend fun sendSignal(transport: TransportMode, peerAddress: String, packet: WirePacket): Boolean {
+        return when (transport) {
+            TransportMode.BLUETOOTH -> btTransport.sendPacket(peerAddress, packet)
+            TransportMode.WIFI -> wifiTransport.sendPacket(peerAddress, packet)
+        }
+    }
+
+    fun startOutgoingCall(peerAddress: String, peerName: String, transport: TransportMode) {
         if (_state.value.phase != CallPhase.IDLE) return
         val callId = UUID.randomUUID().toString()
         hasLoggedCurrentCall = false
+        val label = if (transport == TransportMode.BLUETOOTH) "Bluetooth RFCOMM" else "Wi-Fi"
         _state.value = ActiveCallState(
             phase = CallPhase.OUTGOING_RINGING,
             callId = callId,
             peerAddress = peerAddress,
             peerName = peerName,
+            transport = transport,
             isOutgoing = true,
-            statusText = "Calling via Bluetooth RFCOMM..."
+            statusText = "Calling via $label..."
         )
         scope.launch {
-            val sent = transport.sendPacket(
+            val sent = sendSignal(
+                transport,
                 peerAddress,
                 WirePacket(
                     id = callId,
@@ -125,17 +145,18 @@ class CallManager(
                 )
             )
             if (!sent) {
-                finishCall("Could not reach peer over Bluetooth")
+                finishCall("Could not reach peer over $label")
                 return@launch
             }
             startRingTimeout()
         }
     }
 
-    fun handleIncomingOffer(peerAddress: String, peerName: String, packet: WirePacket) {
+    fun handleIncomingOffer(peerAddress: String, peerName: String, transport: TransportMode, packet: WirePacket) {
         if (_state.value.phase != CallPhase.IDLE) {
             scope.launch {
-                transport.sendPacket(
+                sendSignal(
+                    transport,
                     peerAddress,
                     WirePacket(type = PacketType.CALL_REJECT, senderName = localNameProvider(), body = packet.body.ifBlank { packet.id })
                 )
@@ -144,13 +165,15 @@ class CallManager(
         }
         hasLoggedCurrentCall = false
         val callId = packet.body.ifBlank { packet.id }
+        val label = if (transport == TransportMode.BLUETOOTH) "Bluetooth" else "Wi-Fi"
         _state.value = ActiveCallState(
             phase = CallPhase.INCOMING_RINGING,
             callId = callId,
             peerAddress = peerAddress,
             peerName = peerName,
+            transport = transport,
             isOutgoing = false,
-            statusText = "Incoming Bluetooth voice call"
+            statusText = "Incoming $label voice call"
         )
         startRinging()
         startRingTimeout()
@@ -164,62 +187,92 @@ class CallManager(
         _state.value = current.copy(phase = CallPhase.CONNECTING, statusText = "Connecting audio...")
 
         scope.launch {
-            val server = transport.openAudioServerSocket()
-            if (server == null) {
-                transport.sendPacket(
+            if (current.transport == TransportMode.WIFI) {
+                val sent = sendSignal(
+                    TransportMode.WIFI,
                     current.peerAddress,
-                    WirePacket(type = PacketType.CALL_REJECT, senderName = localNameProvider(), body = current.callId)
+                    WirePacket(type = PacketType.CALL_ANSWER, senderName = localNameProvider(), body = current.callId)
                 )
-                finishCall("Bluetooth audio unavailable")
-                return@launch
+                if (!sent) {
+                    finishCall("Lost Wi-Fi connection to caller")
+                    return@launch
+                }
+                startWifiAudioBridge(current.peerAddress)
+            } else {
+                val server = btTransport.openAudioServerSocket()
+                if (server == null) {
+                    sendSignal(
+                        TransportMode.BLUETOOTH,
+                        current.peerAddress,
+                        WirePacket(type = PacketType.CALL_REJECT, senderName = localNameProvider(), body = current.callId)
+                    )
+                    finishCall("Bluetooth audio unavailable")
+                    return@launch
+                }
+                btAudioServerSocket = server
+                val sent = sendSignal(
+                    TransportMode.BLUETOOTH,
+                    current.peerAddress,
+                    WirePacket(type = PacketType.CALL_ANSWER, senderName = localNameProvider(), body = current.callId)
+                )
+                if (!sent) {
+                    finishCall("Lost Bluetooth connection to caller")
+                    return@launch
+                }
+                val socket = try {
+                    server.accept()
+                } catch (e: IOException) {
+                    Log.w(TAG, "BT audio accept error: ${e.message}")
+                    null
+                } finally {
+                    runCatching { server.close() }
+                    btAudioServerSocket = null
+                }
+                if (socket == null) {
+                    finishCall("Audio stream failed to connect")
+                    return@launch
+                }
+                startBluetoothAudioBridge(socket)
             }
-            audioServerSocket = server
-
-            val sent = transport.sendPacket(
-                current.peerAddress,
-                WirePacket(type = PacketType.CALL_ANSWER, senderName = localNameProvider(), body = current.callId)
-            )
-            if (!sent) {
-                finishCall("Lost connection to caller")
-                return@launch
-            }
-
-            val socket = try {
-                server.accept()
-            } catch (e: IOException) {
-                Log.w(TAG, "Audio accept error: ${e.message}")
-                null
-            } finally {
-                runCatching { server.close() }
-                audioServerSocket = null
-            }
-
-            if (socket == null) {
-                finishCall("Audio stream failed to connect")
-                return@launch
-            }
-            startAudioBridge(socket)
         }
     }
 
-    fun handleIncomingAnswer(peerAddress: String, packet: WirePacket) {
+    fun handleIncomingAnswer(peerAddress: String, transport: TransportMode, packet: WirePacket) {
         val current = _state.value
-        if (current.phase != CallPhase.OUTGOING_RINGING || !current.peerAddress.equals(peerAddress, ignoreCase = true)) return
+        if (current.phase != CallPhase.OUTGOING_RINGING ||
+            current.transport != transport ||
+            !current.peerAddress.equals(peerAddress, ignoreCase = true)
+        ) return
         timeoutJob?.cancel()
         _state.value = current.copy(phase = CallPhase.CONNECTING, statusText = "Connecting audio...")
 
         scope.launch {
-            val socket = transport.connectAudioSocket(peerAddress)
-            if (socket == null) {
-                transport.sendPacket(
-                    peerAddress,
-                    WirePacket(type = PacketType.CALL_END, senderName = localNameProvider(), body = current.callId)
-                )
-                finishCall("Could not establish voice stream")
-                return@launch
+            if (transport == TransportMode.WIFI) {
+                startWifiAudioBridge(peerAddress)
+            } else {
+                val socket = btTransport.connectAudioSocket(peerAddress)
+                if (socket == null) {
+                    sendSignal(
+                        TransportMode.BLUETOOTH,
+                        peerAddress,
+                        WirePacket(type = PacketType.CALL_END, senderName = localNameProvider(), body = current.callId)
+                    )
+                    finishCall("Could not establish Bluetooth voice stream")
+                    return@launch
+                }
+                startBluetoothAudioBridge(socket)
             }
-            startAudioBridge(socket)
         }
+    }
+
+    fun handleIncomingAudioFrame(peerAddress: String, base64Pcm: String) {
+        val current = _state.value
+        if (current.phase != CallPhase.ACTIVE ||
+            current.transport != TransportMode.WIFI ||
+            !current.peerAddress.equals(peerAddress, ignoreCase = true)
+        ) return
+        val bytes = runCatching { Base64.decode(base64Pcm, Base64.NO_WRAP) }.getOrNull() ?: return
+        runCatching { wifiAudioTrack?.write(bytes, 0, bytes.size) }
     }
 
     fun rejectCall() {
@@ -228,7 +281,8 @@ class CallManager(
         stopRinging()
         timeoutJob?.cancel()
         scope.launch {
-            transport.sendPacket(
+            sendSignal(
+                current.transport,
                 current.peerAddress,
                 WirePacket(type = PacketType.CALL_REJECT, senderName = localNameProvider(), body = current.callId)
             )
@@ -242,7 +296,8 @@ class CallManager(
         stopRinging()
         timeoutJob?.cancel()
         scope.launch {
-            transport.sendPacket(
+            sendSignal(
+                current.transport,
                 current.peerAddress,
                 WirePacket(type = PacketType.CALL_END, senderName = localNameProvider(), body = current.callId)
             )
@@ -260,8 +315,7 @@ class CallManager(
 
     fun toggleMute() {
         val current = _state.value
-        val next = !current.isMuted
-        _state.value = current.copy(isMuted = next)
+        _state.value = current.copy(isMuted = !current.isMuted)
     }
 
     fun toggleSpeaker() {
@@ -273,24 +327,10 @@ class CallManager(
 
     @Suppress("DEPRECATION")
     private fun applySpeakerphone(enabled: Boolean) {
-        runCatching {
-            audioManager.isSpeakerphoneOn = enabled
-        }
+        runCatching { audioManager.isSpeakerphoneOn = enabled }
     }
 
-    private fun startAudioBridge(socket: BluetoothSocket) {
-        audioSocket = socket
-        _state.value = _state.value.copy(
-            phase = CallPhase.ACTIVE,
-            durationSeconds = 0,
-            statusText = "Connected • Bluetooth Audio"
-        )
-
-        runCatching {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            applySpeakerphone(_state.value.isSpeakerOn)
-        }
-
+    private fun startDurationTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
             while (isActive && _state.value.phase == CallPhase.ACTIVE) {
@@ -298,53 +338,128 @@ class CallManager(
                 _state.value = _state.value.copy(durationSeconds = _state.value.durationSeconds + 1)
             }
         }
+    }
 
-        // TX: Microphone -> Bluetooth RFCOMM OutputStream
+    private fun startWifiAudioBridge(peerAddress: String) {
+        _state.value = _state.value.copy(
+            phase = CallPhase.ACTIVE,
+            durationSeconds = 0,
+            statusText = "Connected • Wi-Fi Audio"
+        )
+        runCatching {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            applySpeakerphone(_state.value.isSpeakerOn)
+        }
+        startDurationTimer()
+
+        // Create playback track for incoming base64 PCM frames
+        val minOut = AudioTrack.getMinBufferSize(WIFI_SAMPLE_RATE, CHANNEL_OUT, AUDIO_ENCODING)
+            .coerceAtLeast(WIFI_FRAME_BYTES * 4)
+        wifiAudioTrack = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(WIFI_SAMPLE_RATE)
+                        .setChannelMask(CHANNEL_OUT)
+                        .setEncoding(AUDIO_ENCODING)
+                        .build()
+                )
+                .setBufferSizeInBytes(minOut)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .apply { play() }
+        }.getOrNull()
+
         audioTxJob?.cancel()
         audioTxJob = scope.launch {
-            if (!hasMicPermission()) {
-                Log.w(TAG, "Microphone permission missing; receive-only mode")
-                return@launch
-            }
-            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_IN, AUDIO_ENCODING)
-                .coerceAtLeast(FRAME_BYTES * 2)
+            if (!hasMicPermission()) return@launch
+            val minIn = AudioRecord.getMinBufferSize(WIFI_SAMPLE_RATE, CHANNEL_IN, AUDIO_ENCODING)
+                .coerceAtLeast(WIFI_FRAME_BYTES * 2)
             val recorder = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    SAMPLE_RATE,
-                    CHANNEL_IN,
-                    AUDIO_ENCODING,
-                    minBuf
-                )
+                AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, WIFI_SAMPLE_RATE, CHANNEL_IN, AUDIO_ENCODING, minIn)
             }.getOrNull() ?: return@launch
 
-            var aec: AcousticEchoCanceler? = null
-            var ns: NoiseSuppressor? = null
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            val aec = if (AcousticEchoCanceler.isAvailable()) {
+                runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+            val ns = if (NoiseSuppressor.isAvailable()) {
+                runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+
+            try {
+                val buf = ByteArray(WIFI_FRAME_BYTES)
+                recorder.startRecording()
+                while (isActive && _state.value.phase == CallPhase.ACTIVE) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0 && !_state.value.isMuted) {
+                        val b64 = Base64.encodeToString(buf.copyOf(read), Base64.NO_WRAP)
+                        wifiTransport.sendPacket(
+                            peerAddress,
+                            WirePacket(
+                                type = PacketType.AUDIO_FRAME,
+                                senderName = localNameProvider(),
+                                body = b64
+                            )
+                        )
+                    }
+                }
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
             }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
-            }
+        }
+    }
+
+    private fun startBluetoothAudioBridge(socket: BluetoothSocket) {
+        btAudioSocket = socket
+        _state.value = _state.value.copy(
+            phase = CallPhase.ACTIVE,
+            durationSeconds = 0,
+            statusText = "Connected • Bluetooth Audio"
+        )
+        runCatching {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            applySpeakerphone(_state.value.isSpeakerOn)
+        }
+        startDurationTimer()
+
+        audioTxJob?.cancel()
+        audioTxJob = scope.launch {
+            if (!hasMicPermission()) return@launch
+            val minBuf = AudioRecord.getMinBufferSize(BT_SAMPLE_RATE, CHANNEL_IN, AUDIO_ENCODING)
+                .coerceAtLeast(BT_FRAME_BYTES * 2)
+            val recorder = runCatching {
+                AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, BT_SAMPLE_RATE, CHANNEL_IN, AUDIO_ENCODING, minBuf)
+            }.getOrNull() ?: return@launch
+
+            val aec = if (AcousticEchoCanceler.isAvailable()) {
+                runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
+            val ns = if (NoiseSuppressor.isAvailable()) {
+                runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            } else null
 
             try {
                 val out = socket.outputStream
-                val buffer = ByteArray(FRAME_BYTES)
-                val silence = ByteArray(FRAME_BYTES)
+                val buf = ByteArray(BT_FRAME_BYTES)
+                val silence = ByteArray(BT_FRAME_BYTES)
                 recorder.startRecording()
                 while (isActive && _state.value.phase == CallPhase.ACTIVE && socket.isConnected) {
-                    val read = recorder.read(buffer, 0, buffer.size)
+                    val read = recorder.read(buf, 0, buf.size)
                     if (read > 0) {
-                        if (_state.value.isMuted) {
-                            out.write(silence, 0, read)
-                        } else {
-                            out.write(buffer, 0, read)
-                        }
+                        out.write(if (_state.value.isMuted) silence else buf, 0, read)
                         out.flush()
                     }
                 }
-            } catch (e: IOException) {
-                Log.d(TAG, "Audio TX ended: ${e.message}")
+            } catch (_: IOException) {
             } finally {
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
@@ -353,11 +468,10 @@ class CallManager(
             }
         }
 
-        // RX: Bluetooth RFCOMM InputStream -> Speaker/Earpiece
         audioRxJob?.cancel()
         audioRxJob = scope.launch {
-            val minBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_OUT, AUDIO_ENCODING)
-                .coerceAtLeast(FRAME_BYTES * 2)
+            val minBuf = AudioTrack.getMinBufferSize(BT_SAMPLE_RATE, CHANNEL_OUT, AUDIO_ENCODING)
+                .coerceAtLeast(BT_FRAME_BYTES * 2)
             val track = runCatching {
                 AudioTrack.Builder()
                     .setAudioAttributes(
@@ -368,7 +482,7 @@ class CallManager(
                     )
                     .setAudioFormat(
                         AudioFormat.Builder()
-                            .setSampleRate(SAMPLE_RATE)
+                            .setSampleRate(BT_SAMPLE_RATE)
                             .setChannelMask(CHANNEL_OUT)
                             .setEncoding(AUDIO_ENCODING)
                             .build()
@@ -380,21 +494,18 @@ class CallManager(
 
             try {
                 val input = socket.inputStream
-                val buffer = ByteArray(FRAME_BYTES * 2)
+                val buf = ByteArray(BT_FRAME_BYTES * 2)
                 track.play()
                 while (isActive && _state.value.phase == CallPhase.ACTIVE && socket.isConnected) {
-                    val read = input.read(buffer)
+                    val read = input.read(buf)
                     if (read <= 0) break
-                    track.write(buffer, 0, read)
+                    track.write(buf, 0, read)
                 }
-            } catch (e: IOException) {
-                Log.d(TAG, "Audio RX ended: ${e.message}")
+            } catch (_: IOException) {
             } finally {
                 runCatching { track.stop() }
                 runCatching { track.release() }
-                if (_state.value.phase == CallPhase.ACTIVE) {
-                    finishCall("Call ended")
-                }
+                if (_state.value.phase == CallPhase.ACTIVE) finishCall("Call ended")
             }
         }
     }
@@ -405,7 +516,8 @@ class CallManager(
             delay(35_000L)
             val phase = _state.value.phase
             if (phase == CallPhase.OUTGOING_RINGING || phase == CallPhase.INCOMING_RINGING) {
-                transport.sendPacket(
+                sendSignal(
+                    _state.value.transport,
                     _state.value.peerAddress,
                     WirePacket(type = PacketType.CALL_END, senderName = localNameProvider(), body = _state.value.callId)
                 )
@@ -418,9 +530,7 @@ class CallManager(
         runCatching {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             activeRingtone = RingtoneManager.getRingtone(context, uri)?.apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    isLooping = true
-                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
                 play()
             }
         }
@@ -462,10 +572,13 @@ class CallManager(
         audioTxJob?.cancel()
         audioRxJob?.cancel()
 
-        runCatching { audioServerSocket?.close() }
-        audioServerSocket = null
-        runCatching { audioSocket?.close() }
-        audioSocket = null
+        runCatching { btAudioServerSocket?.close() }
+        btAudioServerSocket = null
+        runCatching { btAudioSocket?.close() }
+        btAudioSocket = null
+        runCatching { wifiAudioTrack?.stop() }
+        runCatching { wifiAudioTrack?.release() }
+        wifiAudioTrack = null
 
         runCatching {
             applySpeakerphone(false)
@@ -484,6 +597,7 @@ class CallManager(
                     id = current.callId.ifBlank { UUID.randomUUID().toString() },
                     peerAddress = current.peerAddress,
                     peerName = current.peerName.ifBlank { current.peerAddress },
+                    transport = current.transport,
                     direction = direction,
                     timestamp = System.currentTimeMillis(),
                     durationSeconds = current.durationSeconds

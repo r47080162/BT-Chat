@@ -1,8 +1,24 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+val releaseStoreFile = localProps.getProperty("release.storeFile")
+    ?: System.getenv("BTCHAT_STORE_FILE")
+val releaseStorePassword = localProps.getProperty("release.storePassword")
+    ?: System.getenv("BTCHAT_STORE_PASSWORD")
+val releaseKeyAlias = localProps.getProperty("release.keyAlias")
+    ?: System.getenv("BTCHAT_KEY_ALIAS")
+val releaseKeyPassword = localProps.getProperty("release.keyPassword")
+    ?: System.getenv("BTCHAT_KEY_PASSWORD")
 
 android {
     namespace = "com.btchat.app"
@@ -12,17 +28,30 @@ android {
         applicationId = "com.btchat.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    signingConfigs {
+        if (!releaseStoreFile.isNullOrBlank() && file(releaseStoreFile).exists()) {
+            create("release") {
+                storeFile = file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

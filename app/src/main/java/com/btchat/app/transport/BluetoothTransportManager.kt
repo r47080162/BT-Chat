@@ -405,6 +405,7 @@ class BluetoothTransportManager(
                         IncomingPacketEvent(
                             peerAddress = address,
                             peerName = resolvedName,
+                            transport = com.btchat.app.data.TransportMode.BLUETOOTH,
                             packet = packet
                         )
                     )

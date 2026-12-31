@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -21,8 +22,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.btchat.app.calling.CallPhase
+import com.btchat.app.data.TransportMode
 import com.btchat.app.ui.ChatViewModel
 import com.btchat.app.ui.components.FloatingPillNavBar
 import com.btchat.app.ui.components.GlassBackdrop
@@ -50,20 +53,29 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
+    val context = LocalContext.current
     val chats by vm.chats.collectAsState()
     val messages by vm.messages.collectAsState()
     val callLogs by vm.callLogs.collectAsState()
     val statuses by vm.statuses.collectAsState()
     val settings by vm.settings.collectAsState()
+
     val isBluetoothEnabled by vm.isBluetoothEnabled.collectAsState()
-    val isDiscovering by vm.isDiscovering.collectAsState()
+    val isBtDiscovering by vm.isBtDiscovering.collectAsState()
     val pairedDevices by vm.pairedDevices.collectAsState()
     val discoveredDevices by vm.discoveredDevices.collectAsState()
-    val connectedAddresses by vm.connectedAddresses.collectAsState()
-    val statusMessage by vm.statusMessage.collectAsState()
+    val connectedBtAddresses by vm.connectedBtAddresses.collectAsState()
+    val btStatusMessage by vm.btStatusMessage.collectAsState()
+
+    val isWifiRelayConnected by vm.isWifiRelayConnected.collectAsState()
+    val isWifiScanning by vm.isWifiScanning.collectAsState()
+    val wifiLanPeers by vm.wifiLanPeers.collectAsState()
+    val wifiStatusMessage by vm.wifiStatusMessage.collectAsState()
+
     val activeCall by vm.activeCall.collectAsState()
-    val selectedPeerAddress by vm.selectedPeerAddress.collectAsState()
+    val selectedChat by vm.selectedChat.collectAsState()
     val typingPeers by vm.typingPeers.collectAsState()
+    val noticeMessage by vm.noticeMessage.collectAsState()
 
     var selectedTab by remember { mutableStateOf(MainTab.CHATS) }
     var showDiscovery by remember { mutableStateOf(false) }
@@ -87,29 +99,34 @@ private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        vm.startBluetooth()
+        vm.startTransports()
     }
 
     val enableBtLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        vm.startBluetooth()
+        vm.startTransports()
     }
 
     val discoverableLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        vm.startBluetooth()
+        vm.startTransports()
     }
 
     LaunchedEffect(Unit) {
         permissionLauncher.launch(requiredPermissions)
     }
 
-    val requestEnableBt: () -> Unit = {
-        runCatching {
-            enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+    LaunchedEffect(noticeMessage) {
+        noticeMessage?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            vm.clearNotice()
         }
+    }
+
+    val requestEnableBt: () -> Unit = {
+        runCatching { enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
     }
 
     val requestDiscoverable: () -> Unit = {
@@ -121,7 +138,9 @@ private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
         }
     }
 
-    // Active / Incoming Call Screen takes priority over everything
+    val activeMode = settings.transportMode
+    val activeStatusText = if (activeMode == TransportMode.BLUETOOTH) btStatusMessage else wifiStatusMessage
+
     if (activeCall.phase != CallPhase.IDLE) {
         CallScreen(
             callState = activeCall,
@@ -134,25 +153,35 @@ private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
         return
     }
 
-    // Open chat detail screen
-    val openAddr = selectedPeerAddress
-    if (openAddr != null) {
-        val chat = chats.firstOrNull { it.peerAddress.equals(openAddr, ignoreCase = true) }
-        val peerName = chat?.peerName ?: vm.transport.getPeerName(openAddr)
-        val chatMessages = messages.filter { it.peerAddress.equals(openAddr, ignoreCase = true) }
+    val openKey = selectedChat
+    if (openKey != null) {
+        val chat = chats.firstOrNull {
+            it.peerAddress.equals(openKey.peerAddress, ignoreCase = true) && it.transport == openKey.transport
+        }
+        val peerName = chat?.peerName ?: openKey.peerName
+        val chatMessages = messages.filter {
+            it.peerAddress.equals(openKey.peerAddress, ignoreCase = true) && it.transport == openKey.transport
+        }
+        val isOnline = when (openKey.transport) {
+            TransportMode.BLUETOOTH -> connectedBtAddresses.contains(openKey.peerAddress)
+            TransportMode.WIFI -> isWifiRelayConnected
+        }
         ChatDetailScreen(
-            peerAddress = openAddr,
+            peerAddress = openKey.peerAddress,
             peerName = peerName,
-            isConnected = connectedAddresses.contains(openAddr),
-            isTyping = typingPeers.contains(openAddr),
+            chatTransport = openKey.transport,
+            activeTransportMode = activeMode,
+            isConnected = isOnline,
+            isTyping = typingPeers.contains("${openKey.transport.name}:${openKey.peerAddress}"),
             messages = chatMessages,
             onBack = { vm.closeChat() },
-            onSendMessage = { text -> vm.sendMessage(openAddr, peerName, text) },
-            onTyping = { vm.sendTyping(openAddr) },
-            onStartCall = { vm.startVoiceCall(openAddr, peerName) },
+            onSendMessage = { text -> vm.sendMessage(openKey.peerAddress, peerName, openKey.transport, text) },
+            onTyping = { vm.sendTyping(openKey.peerAddress, openKey.transport) },
+            onStartCall = { vm.startVoiceCall(openKey.peerAddress, peerName, openKey.transport) },
+            onSwitchMode = { vm.setTransportMode(it) },
             onToggleStar = { vm.toggleStar(it) },
-            onClearChat = { vm.clearChat(openAddr) },
-            onReconnect = { vm.openChat(openAddr, peerName) }
+            onClearChat = { vm.clearChat(openKey.peerAddress, openKey.transport) },
+            onReconnect = { vm.openChat(openKey.peerAddress, peerName, openKey.transport) }
         )
         return
     }
@@ -164,36 +193,44 @@ private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
             when (selectedTab) {
                 MainTab.CHATS -> ChatsHomeScreen(
                     chats = chats,
-                    connectedAddresses = connectedAddresses,
+                    transportMode = activeMode,
+                    connectedBtAddresses = connectedBtAddresses,
                     isBluetoothEnabled = isBluetoothEnabled,
-                    statusMessage = statusMessage,
-                    onOpenChat = { vm.openChat(it.peerAddress, it.peerName) },
+                    isWifiRelayConnected = isWifiRelayConnected,
+                    statusMessage = activeStatusText,
+                    onSelectTransportMode = { vm.setTransportMode(it) },
+                    onOpenChat = { vm.openChat(it.peerAddress, it.peerName, it.transport) },
                     onOpenDiscovery = {
-                        vm.refreshPairedDevices()
+                        if (activeMode == TransportMode.BLUETOOTH) vm.refreshPairedDevices()
                         showDiscovery = true
                     },
                     onEnableBluetooth = requestEnableBt,
-                    onTogglePin = { vm.togglePin(it) },
-                    onToggleMute = { vm.toggleMute(it) },
-                    onDeleteChat = { vm.deleteChat(it) }
+                    onReconnectRelay = { vm.restartWifiRelay() },
+                    onTogglePin = { vm.togglePin(it.peerAddress, it.transport) },
+                    onToggleMute = { vm.toggleMute(it.peerAddress, it.transport) },
+                    onDeleteChat = { vm.deleteChat(it.peerAddress, it.transport) }
                 )
 
                 MainTab.UPDATES -> UpdatesScreen(
                     statuses = statuses,
+                    transportMode = activeMode,
                     onPostStatus = { vm.postStatus(it) },
                     onMarkViewed = { vm.markStatusViewed(it) }
                 )
 
                 MainTab.CALLS -> CallsScreen(
                     callLogs = callLogs,
-                    onCallPeer = { addr, name -> vm.startVoiceCall(addr, name) },
+                    onCallPeer = { addr, name, transport -> vm.startVoiceCall(addr, name, transport) },
                     onClearLogs = { vm.clearCallLogs() }
                 )
 
                 MainTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    isWifiRelayConnected = isWifiRelayConnected,
                     onUpdateSettings = { vm.updateSettings(it) },
+                    onSelectTransportMode = { vm.setTransportMode(it) },
                     onMakeDiscoverable = requestDiscoverable,
+                    onReconnectRelay = { vm.restartWifiRelay() },
                     onRequestPermissions = { permissionLauncher.launch(requiredPermissions) }
                 )
             }
@@ -209,23 +246,33 @@ private fun BTChatRoot(vm: ChatViewModel = viewModel()) {
 
     if (showDiscovery) {
         DiscoveryDialog(
+            transportMode = activeMode,
+            myWifiId = settings.wifiId,
+            isRelayConnected = isWifiRelayConnected,
             pairedDevices = pairedDevices,
             discoveredDevices = discoveredDevices,
-            isDiscovering = isDiscovering,
-            statusMessage = statusMessage,
+            wifiLanPeers = wifiLanPeers,
+            isScanning = if (activeMode == TransportMode.BLUETOOTH) isBtDiscovering else isWifiScanning,
+            statusMessage = activeStatusText,
             onDismiss = { showDiscovery = false },
-            onStartScan = { vm.startDiscovery() },
-            onStopScan = { vm.stopDiscovery() },
+            onStartScan = {
+                if (activeMode == TransportMode.BLUETOOTH) vm.startBtDiscovery() else vm.scanWifiLan()
+            },
+            onStopScan = { vm.stopBtDiscovery() },
             onMakeDiscoverable = requestDiscoverable,
+            onConnectWifiId = { id ->
+                showDiscovery = false
+                vm.addWifiPeerById(id)
+            },
             onSelectPeer = { peer ->
                 showDiscovery = false
-                vm.stopDiscovery()
-                vm.openChat(peer.address, peer.name)
+                vm.stopBtDiscovery()
+                vm.openChat(peer.address, peer.name, peer.transport)
             },
             onCallPeer = { peer ->
                 showDiscovery = false
-                vm.stopDiscovery()
-                vm.startVoiceCall(peer.address, peer.name)
+                vm.stopBtDiscovery()
+                vm.startVoiceCall(peer.address, peer.name, peer.transport)
             }
         )
     }
